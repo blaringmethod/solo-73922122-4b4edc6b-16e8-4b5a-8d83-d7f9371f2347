@@ -1,0 +1,119 @@
+{
+  "generatedAt": "2026-12-02T19:39:57.658Z",
+  "baseUrl": "http://127.0.0.1:4173",
+  "total": 20,
+  "passed": 20,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "页面标题与挂载",
+      "ok": true,
+      "detail": "展讯封面校样 · 双框共用黑遮罩求解"
+    },
+    {
+      "name": "A 页面候选 p === Node oracle（54）",
+      "ok": true,
+      "detail": "{\"page\":\"54%\",\"oracle\":\"54%\"}"
+    },
+    {
+      "name": "A 候选最低对比度 ≥ 4.5",
+      "ok": true,
+      "detail": "4.587807"
+    },
+    {
+      "name": "A 确认后左栏校样徽章为 54%",
+      "ok": true,
+      "detail": "54%"
+    },
+    {
+      "name": "A 离屏遮罩合成读回为灰像素且对比度 ≥ 4.5（8 位量化后）",
+      "ok": true,
+      "detail": "{\"offscreen\":{\"r\":117,\"g\":117,\"b\":117,\"a\":255},\"contrast\":\"4.6075\"}"
+    },
+    {
+      "name": "A 已确认校样画布控制点为灰像素且对比度 ≥ 4.5（标注不铺色）",
+      "ok": true,
+      "detail": "{\"proofCanvas\":{\"r\":117,\"g\":117,\"b\":117,\"a\":255,\"css\":{\"x\":385.093994140625,\"y\":432.753662109375},\"dpr\":1},\"contrast\":\"4.6075\"}"
+    },
+    {
+      "name": "B 计算挂起时状态为 computing",
+      "ok": true,
+      "detail": "computing"
+    },
+    {
+      "name": "换图计算期间旧校样 A（54%）仍在左栏可见",
+      "ok": true,
+      "detail": "54%"
+    },
+    {
+      "name": "切回 A 后候选恢复 54% 且未发起新的挂起计算",
+      "ok": true,
+      "detail": "{\"candAfterBack\":\"54%\",\"gateCountAfterBack\":1}"
+    },
+    {
+      "name": "B 迟到结果自身 p=51（与 Node oracle 一致）",
+      "ok": true,
+      "detail": "{\"keyB\":\"photo-1bc19c6e-e3d1-4164-aa4b-9b1e7e7af9b4|wide[246,2949,3604,819]|narrow[328,410,1393,2540]\",\"pB\":51,\"cacheHasB\":false}"
+    },
+    {
+      "name": "迟到 B 未应用：候选/确认仍是 A 的 key 与 54%",
+      "ok": true,
+      "detail": "{\"candidateKey\":\"photo-53f27242-b575-4cd9-bd2a-d59ee0ffec0f|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"candidateP\":54,\"confirmedKey\":\"photo-53f27242-b575-4cd9-bd2a-d59ee0ffec0f|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"confirmedP\":54,\"cacheHasB\":true,\"staleLogged\":true}"
+    },
+    {
+      "name": "迟到结果按其自身 key 归档缓存且有 stale 日志",
+      "ok": true,
+      "detail": "{\"candidateKey\":\"photo-53f27242-b575-4cd9-bd2a-d59ee0ffec0f|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"candidateP\":54,\"confirmedKey\":\"photo-53f27242-b575-4cd9-bd2a-d59ee0ffec0f|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"confirmedP\":54,\"cacheHasB\":true,\"staleLogged\":true}"
+    },
+    {
+      "name": "竞态后再次确认仍为 A/54%",
+      "ok": true,
+      "detail": "54%"
+    },
+    {
+      "name": "C 数值改框后页面 p 与 Node oracle 一致（窄版 g=235 控制 → 50）",
+      "ok": true,
+      "detail": "{\"page\":\"50%\",\"oracle\":50,\"editedWide\":{\"x\":60,\"y\":60,\"w\":220,\"h\":220},\"gMax\":235}"
+    },
+    {
+      "name": "D 文件选择器载入 second-photo → p=51",
+      "ok": true,
+      "detail": "51%"
+    },
+    {
+      "name": "E 拖拽起点在视口内且命中编辑画布",
+      "ok": true,
+      "detail": "{\"inViewport\":true,\"hitTag\":\"CANVAS\",\"hitTestid\":\"editor-canvas\",\"sx\":1083.563232421875,\"sy\":211.9921875}"
+    },
+    {
+      "name": "E 鼠标拖拽使窄版框移动约 (+120,+60)、尺寸不变且选中态切换",
+      "ok": true,
+      "detail": "{\"r0\":{\"x\":328,\"y\":410,\"w\":1393,\"h\":2540},\"n\":{\"x\":448,\"y\":470,\"w\":1393,\"h\":2540},\"selected\":\"narrow\"}"
+    },
+    {
+      "name": "E 拖拽提交后重算 p 与 Node oracle 一致（横版 g=238 仍控制 → 51）",
+      "ok": true,
+      "detail": "{\"pageP\":51,\"oracleP\":51,\"gMax\":238}"
+    },
+    {
+      "name": "浏览器无 pageerror",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "name": "浏览器 console 无 error 级别日志",
+      "ok": true,
+      "detail": "[]"
+    }
+  ],
+  "pageErrors": [],
+  "consoleErrors": [],
+  "screenshots": [
+    "docs/selfcheck/shots/01-bright-candidate.png",
+    "docs/selfcheck/shots/02-bright-confirmed.png",
+    "docs/selfcheck/shots/03-race-stale-result.png",
+    "docs/selfcheck/shots/04-box-edit-p50.png",
+    "docs/selfcheck/shots/05-file-second-confirmed.png",
+    "docs/selfcheck/shots/06-drag-narrow.png"
+  ]
+}

@@ -1,0 +1,10 @@
+services:
+  proof-page:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gray-title-mask-proof:1.0.0
+    container_name: gray-title-mask-proof
+    ports:
+      - "8080:80"
+    restart: unless-stopped
