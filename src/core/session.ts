@@ -24,6 +24,30 @@ function rectSummary(r: Rect): string {
   return `x${r.x},y${r.y},${r.w}×${r.h}`;
 }
 
+/** 一次在途计算任务的世代信息（用于迟到结果守卫与灰度释放时机）。 */
+interface JobRecord {
+  jobSeq: number;
+  key: string;
+  photoId: string;
+  /** 发起时该照片的世代号；照片重新载入会递增世代。 */
+  photoGeneration: number;
+  /** 发起时的草稿世代；改框 / 换图会递增。 */
+  revision: number;
+}
+
+interface PhotoGeneration {
+  generation: number;
+  name: string;
+}
+
+export interface ProofSessionOptions {
+  /**
+   * 照片彻底退出（草稿与已确认校样都不再使用、且无在途计算）时回调：
+   * UI 可在此释放主线程上的灰度副本与画布后备存储。
+   */
+  onRetirePhoto?: (photoId: string) => void;
+}
+
 /**
  * 校样会话：管理“已确认校样”与“编辑草稿”两条线，以及计算任务的世代守卫。
  *
@@ -31,9 +55,11 @@ function rectSummary(r: Rect): string {
  * - confirmed（左栏旧校样）只有在当前草稿的结果计算完成且用户确认后才会被替换；
  * - 每次草稿输入变化都会递增 draftRevision；异步结果返回时只有
  *   “revision 仍一致且 key 等于当前草稿 key”才能成为候选；
- * - 迟到结果不会被丢弃：按其自身 key 写入内容缓存，将来草稿恰好回到
- *   同一张照片 + 完全相同的两个框时可直接复用——即“迟到的结果只能用于
- *   它所对应的照片和框”。
+ * - 内存回收：一张照片只有同时被草稿或已确认校样引用、或仍有在途计算时才保留。
+ *   换图 / 确认新校样后，一旦当前遮罩算完，既不在草稿也不在已确认校样中的照片
+ *   会被退休：删除它的全部结果缓存、通知计算端释放灰度副本、回调 UI 释放主线程副本；
+ * - 迟到结果守卫：已退休照片（或旧世代照片）的结果晚到时一律丢弃——
+ *   不写入缓存、不替换当前候选，因此退出的照片不可能借迟到结果“复活”。
  */
 export class ProofSession {
   state: SessionState;
@@ -43,9 +69,15 @@ export class ProofSession {
   private cache = new Map<string, MaskResult>();
   private draftRevision = 0;
   private eventSeq = 0;
+  /** 仍被引用（草稿/已确认校样/在途计算）的照片世代登记；退休即删除。 */
+  private photoGenerations = new Map<string, PhotoGeneration>();
+  /** 在途计算：jobSeq → 世代记录。 */
+  private jobs = new Map<number, JobRecord>();
+  private readonly onRetirePhoto?: (photoId: string) => void;
 
-  constructor(computer: MaskComputer) {
+  constructor(computer: MaskComputer, options: ProofSessionOptions = {}) {
     this.computer = computer;
+    this.onRetirePhoto = options.onRetirePhoto;
     this.state = {
       draft: { photo: null, boxes: defaultBoxes(1, 1) },
       confirmed: null,
@@ -82,9 +114,85 @@ export class ProofSession {
     return buildKey(photo.id, boxes);
   }
 
+  /** 调试 / 自测：当前仍被保留（未退休）的照片 id。 */
+  retainedPhotoIds(): string[] {
+    return Array.from(this.photoGenerations.keys());
+  }
+
+  /** 调试 / 自测：仍有在途计算的照片 id。 */
+  inFlightPhotoIds(): string[] {
+    return Array.from(new Set(Array.from(this.jobs.values()).map((j) => j.photoId)));
+  }
+
+  /** 调试 / 自测：某照片的结果缓存是否仍存在。 */
+  hasCacheForPhoto(photoId: string): boolean {
+    const prefix = `${photoId}|`;
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  /** 草稿与已确认校样当前引用的照片 id 集合。 */
+  private livePhotoIds(): Set<string> {
+    const ids = new Set<string>();
+    const draftId = this.state.draft.photo?.id;
+    if (draftId) ids.add(draftId);
+    if (this.state.confirmed) ids.add(this.state.confirmed.photo.id);
+    return ids;
+  }
+
+  /**
+   * 退休一张照片：清掉它的全部遮罩结果缓存、通知计算端释放灰度副本、
+   * 回调 UI 释放主线程资产。只应对“无引用且无在途计算”的照片调用。
+   */
+  private retirePhoto(photoId: string, name: string): void {
+    this.photoGenerations.delete(photoId);
+    let removed = 0;
+    const prefix = `${photoId}|`;
+    for (const key of Array.from(this.cache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.cache.delete(key);
+        removed += 1;
+      }
+    }
+    try {
+      this.computer.releasePhoto?.(photoId);
+    } catch {
+      // 计算端释放失败不应影响会话主流程。
+    }
+    this.onRetirePhoto?.(photoId);
+    this.log(
+      'info',
+      `照片「${name}」已退出草稿与已确认校样：释放计算端灰度副本，清除 ${removed} 条遮罩结果缓存。`,
+    );
+  }
+
+  /**
+   * 回收所有“无引用且无在途计算”的照片。
+   * 仍在计算的照片保留登记到最后一个结果返回后（由 recompute 的结算路径再次触发）；
+   * 注意：在途只推迟回收时机，不改变“是否仍被使用”的判定。
+   */
+  private pruneRetiredPhotos(): void {
+    const live = this.livePhotoIds();
+    const busy = new Set<string>();
+    for (const job of this.jobs.values()) busy.add(job.photoId);
+    for (const [photoId, entry] of Array.from(this.photoGenerations.entries())) {
+      if (!live.has(photoId) && !busy.has(photoId)) {
+        this.retirePhoto(photoId, entry.name);
+      }
+    }
+  }
+
   /** 载入新照片作为草稿（两个框重置为该尺寸的默认位置）。 */
   loadPhoto(photo: PhotoAsset): void {
     this.draftRevision += 1;
+    const previous = this.photoGenerations.get(photo.id);
+    // 同一 id 重新载入（资产被释放后再次选入）时递增世代，使旧在途结果全部失效。
+    this.photoGenerations.set(photo.id, {
+      generation: (previous?.generation ?? 0) + 1,
+      name: photo.name,
+    });
     this.state.draft = { photo, boxes: defaultBoxes(photo.width, photo.height) };
     this.state.status = 'idle';
     this.state.activeKey = null;
@@ -95,6 +203,8 @@ export class ProofSession {
       `载入照片「${photo.name}」：${photo.width}×${photo.height}，8 位灰度，${(photo.byteSize / 1024).toFixed(0)} KB。两框已放到默认位置。`,
     );
     this.emit();
+    // 换图后旧照片若无在途计算立即回收；仍在计算的等结果返回后回收（不阻塞换图）。
+    this.pruneRetiredPhotos();
   }
 
   /** 更新某个标题框（矩形应为已取整、已夹紧的图像坐标）。 */
@@ -165,6 +275,8 @@ export class ProofSession {
     this.state.error = null;
     this.log('revert', '草稿已恢复为最近一次已确认校样的照片与两个框。');
     this.emit();
+    // 回退可能让原先仅被草稿引用的照片失去引用。
+    this.pruneRetiredPhotos();
     return true;
   }
 
@@ -196,6 +308,8 @@ export class ProofSession {
     const revision = this.draftRevision;
     const jobSeq = (this.state.jobSeq + 1) as number;
     this.state.jobSeq = jobSeq;
+    const photoGeneration = this.photoGenerations.get(photo.id)?.generation ?? 0;
+    this.jobs.set(jobSeq, { jobSeq, key, photoId: photo.id, photoGeneration, revision });
     this.state.status = 'computing';
     this.state.activeKey = key;
     this.state.candidate = null;
@@ -209,9 +323,23 @@ export class ProofSession {
 
     this.computer({ key, photo, boxes })
       .then((result: MaskResult) => {
-        this.cache.set(result.key, result);
+        this.jobs.delete(jobSeq);
+        const currentGeneration = this.photoGenerations.get(photo.id)?.generation;
+        const sameGeneration =
+          currentGeneration !== undefined && currentGeneration === photoGeneration;
+        // “仍在使用”只取决于草稿 / 已确认校样是否引用该照片；
+        // 在途状态只会推迟灰度释放，不会让已退出的照片复活。
+        const photoStillLive = sameGeneration && this.livePhotoIds().has(photo.id);
+
+        if (photoStillLive) {
+          this.cache.set(result.key, result);
+        }
+
         const stillCurrent =
-          revision === this.draftRevision && this.currentKey() === result.key;
+          photoStillLive &&
+          revision === this.draftRevision &&
+          this.currentKey() === result.key;
+
         if (stillCurrent) {
           this.state.candidate = result;
           this.state.status = 'ready';
@@ -223,16 +351,25 @@ export class ProofSession {
             }）；违例像素 ${result.violationsAtChosen}。`,
             result.key,
           );
+        } else if (!photoStillLive) {
+          this.log(
+            'compute-stale',
+            `任务 #${jobSeq} 的结果迟到（p=${result.opacity}%）：照片「${photo.name}」已退出草稿与已确认校样，结果直接丢弃，未写入缓存、未替换候选。`,
+            result.key,
+          );
         } else {
           this.log(
             'compute-stale',
-            `任务 #${jobSeq} 的结果迟到（p=${result.opacity}%）：它只对应「${result.key}」所标识的照片与框，与当前草稿不一致，已归档到结果缓存，未应用。`,
+            `任务 #${jobSeq} 的结果迟到（p=${result.opacity}%）：它只对应「${result.key}」所标识的照片与框，与当前草稿不一致，已归档到该照片仍保留的结果缓存，未应用。`,
             result.key,
           );
         }
         this.emit();
+        // 在途任务归零的退出照片此刻才真正回收（计算端灰度也在算完后释放）。
+        this.pruneRetiredPhotos();
       })
       .catch((err: unknown) => {
+        this.jobs.delete(jobSeq);
         const message = err instanceof Error ? err.message : String(err);
         if (revision === this.draftRevision && this.currentKey() === key) {
           this.state.status = 'error';
@@ -242,6 +379,7 @@ export class ProofSession {
           this.log('error', `过期计算任务 #${jobSeq} 失败：${message}`, key);
         }
         this.emit();
+        this.pruneRetiredPhotos();
       });
   }
 
@@ -270,6 +408,8 @@ export class ProofSession {
       key,
     );
     this.emit();
+    // 新校样确认后，上一份校样的照片（若与当前不同）失去最后引用，立即回收。
+    this.pruneRetiredPhotos();
     return proof;
   }
 }

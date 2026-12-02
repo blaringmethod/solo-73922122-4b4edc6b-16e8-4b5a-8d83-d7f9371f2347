@@ -1,8 +1,8 @@
 {
-  "generatedAt": "2026-12-02T19:39:57.658Z",
+  "generatedAt": "2026-12-02T22:30:49.935Z",
   "baseUrl": "http://127.0.0.1:4173",
-  "total": 20,
-  "passed": 20,
+  "total": 27,
+  "passed": 27,
   "failed": 0,
   "checks": [
     {
@@ -46,24 +46,29 @@
       "detail": "54%"
     },
     {
-      "name": "切回 A 后候选恢复 54% 且未发起新的挂起计算",
+      "name": "切回 A 后新世代任务挂起、状态仍为 computing（计算中可换图）",
       "ok": true,
-      "detail": "{\"candAfterBack\":\"54%\",\"gateCountAfterBack\":1}"
+      "detail": "computing"
+    },
+    {
+      "name": "两个迟到结果结算后当前候选为亮斑 A 的 54%",
+      "ok": true,
+      "detail": "{\"candAfterBack\":\"54%\",\"gateMeta\":[{\"key\":\"photo-bb90be02-865a-4bd6-8338-319f7e82f47d|wide[246,2949,3604,819]|narrow[328,410,1393,2540]\",\"photoId\":\"photo-bb90be02-865a-4bd6-8338-319f7e82f47d\",\"p\":51},{\"key\":\"photo-73a6eb26-86ec-4388-86a6-0c91c0f94387|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"photoId\":\"photo-73a6eb26-86ec-4388-86a6-0c91c0f94387\",\"p\":54}]}"
     },
     {
       "name": "B 迟到结果自身 p=51（与 Node oracle 一致）",
       "ok": true,
-      "detail": "{\"keyB\":\"photo-1bc19c6e-e3d1-4164-aa4b-9b1e7e7af9b4|wide[246,2949,3604,819]|narrow[328,410,1393,2540]\",\"pB\":51,\"cacheHasB\":false}"
+      "detail": "{\"keyB\":\"photo-bb90be02-865a-4bd6-8338-319f7e82f47d|wide[246,2949,3604,819]|narrow[328,410,1393,2540]\",\"photoIdB\":\"photo-bb90be02-865a-4bd6-8338-319f7e82f47d\",\"pB\":51}"
     },
     {
-      "name": "迟到 B 未应用：候选/确认仍是 A 的 key 与 54%",
+      "name": "迟到 B 未应用：候选与已确认校样都不是 B，且两者 p 均为 54%",
       "ok": true,
-      "detail": "{\"candidateKey\":\"photo-53f27242-b575-4cd9-bd2a-d59ee0ffec0f|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"candidateP\":54,\"confirmedKey\":\"photo-53f27242-b575-4cd9-bd2a-d59ee0ffec0f|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"confirmedP\":54,\"cacheHasB\":true,\"staleLogged\":true}"
+      "detail": "{\"candidateKey\":\"photo-73a6eb26-86ec-4388-86a6-0c91c0f94387|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"candidatePhotoId\":\"photo-73a6eb26-86ec-4388-86a6-0c91c0f94387\",\"candidateP\":54,\"confirmedKey\":\"photo-8323eb6f-6115-46d6-83ff-7ee2f984ed0a|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"confirmedPhotoId\":\"photo-8323eb6f-6115-46d6-83ff-7ee2f984ed0a\",\"confirmedP\":54,\"cacheHasB\":false,\"retained\":[\"photo-8323eb6f-6115-46d6-83ff-7ee2f984ed0a\",\"photo-73a6eb26-86ec-4388-86a6-0c91c0f94387\"],\"assetDisposed\":true,\"staleLogged\":true,\"staleDropped\":true}"
     },
     {
-      "name": "迟到结果按其自身 key 归档缓存且有 stale 日志",
+      "name": "已退休照片 B 的迟到结果直接丢弃：不进缓存、主线程资产已释放、有丢弃日志",
       "ok": true,
-      "detail": "{\"candidateKey\":\"photo-53f27242-b575-4cd9-bd2a-d59ee0ffec0f|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"candidateP\":54,\"confirmedKey\":\"photo-53f27242-b575-4cd9-bd2a-d59ee0ffec0f|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"confirmedP\":54,\"cacheHasB\":true,\"staleLogged\":true}"
+      "detail": "{\"candidateKey\":\"photo-73a6eb26-86ec-4388-86a6-0c91c0f94387|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"candidatePhotoId\":\"photo-73a6eb26-86ec-4388-86a6-0c91c0f94387\",\"candidateP\":54,\"confirmedKey\":\"photo-8323eb6f-6115-46d6-83ff-7ee2f984ed0a|wide[246,1659,3604,461]|narrow[328,230,1393,1428]\",\"confirmedPhotoId\":\"photo-8323eb6f-6115-46d6-83ff-7ee2f984ed0a\",\"confirmedP\":54,\"cacheHasB\":false,\"retained\":[\"photo-8323eb6f-6115-46d6-83ff-7ee2f984ed0a\",\"photo-73a6eb26-86ec-4388-86a6-0c91c0f94387\"],\"assetDisposed\":true,\"staleLogged\":true,\"staleDropped\":true}"
     },
     {
       "name": "竞态后再次确认仍为 A/54%",
@@ -96,6 +101,36 @@
       "detail": "{\"pageP\":51,\"oracleP\":51,\"gMax\":238}"
     },
     {
+      "name": "F 计算中换图：在途照片保留（会话在途计数=1），且未提前请求释放灰度",
+      "ok": true,
+      "detail": "{\"sessionInFlight\":[\"photo-cce4fee2-ba5e-434c-b613-24db5490be17\"],\"wrapState\":{\"inFlight\":1,\"releasePending\":false},\"releaseNotCalled\":true,\"assetsHasSecond\":true}"
+    },
+    {
+      "name": "F 算完后旧照片全面回收：会话/包装器/真实 Worker 均不再保留、缓存清空、release 已转发、主线程资产已释放",
+      "ok": true,
+      "detail": "{\"retained\":[\"photo-0c6994dd-aa76-4f37-92b0-baa0ad74ecda\",\"photo-3eda9997-eb13-4c4c-9684-cbd075f246d2\"],\"cacheHasSecond\":false,\"cacheHasBright\":true,\"fRealRetained\":[\"photo-3eda9997-eb13-4c4c-9684-cbd075f246d2\"],\"releasedCalls\":[\"photo-cce4fee2-ba5e-434c-b613-24db5490be17\"],\"secondAssetDisposed\":true,\"candidateP\":54,\"wrapStillHasSecond\":false}"
+    },
+    {
+      "name": "F 多轮换图后无累积：保留集不增长（仅草稿+已确认校样），且每个退出照片都已彻底释放",
+      "ok": true,
+      "detail": "{\"retained\":[\"photo-0c6994dd-aa76-4f37-92b0-baa0ad74ecda\",\"photo-d952bbc1-1d5b-4e2e-b5dc-740a44949615\"],\"fRealRetained\":[\"photo-d952bbc1-1d5b-4e2e-b5dc-740a44949615\"],\"assetCount\":2,\"allRetiredReleased\":true,\"heapBefore\":53500000,\"heapAfter\":53500000}"
+    },
+    {
+      "name": "G 恢复后草稿与已确认校样是同一张照片，且结果缓存命中直接就绪（无需重新选文件）",
+      "ok": true,
+      "detail": "{\"draftId\":\"photo-0b796163-b919-40b9-9976-3fa97c433380\",\"confirmedId\":\"photo-0b796163-b919-40b9-9976-3fa97c433380\",\"status\":\"ready\",\"candidateP\":51}"
+    },
+    {
+      "name": "G 恢复后改框重算成功（未重新选文件），页面 p 与求解器一致",
+      "ok": true,
+      "detail": "{\"page\":\"51%\",\"oracle\":51,\"narrow\":{\"x\":328,\"y\":410,\"w\":900,\"h\":2540}}"
+    },
+    {
+      "name": "G 恢复 → 改框 → 重算 → 确认链路完整，校样更新为新 p",
+      "ok": true,
+      "detail": "51%"
+    },
+    {
       "name": "浏览器无 pageerror",
       "ok": true,
       "detail": "[]"
@@ -114,6 +149,8 @@
     "docs/selfcheck/shots/03-race-stale-result.png",
     "docs/selfcheck/shots/04-box-edit-p50.png",
     "docs/selfcheck/shots/05-file-second-confirmed.png",
-    "docs/selfcheck/shots/06-drag-narrow.png"
+    "docs/selfcheck/shots/06-drag-narrow.png",
+    "docs/selfcheck/shots/07-memory-release.png",
+    "docs/selfcheck/shots/08-revert-recompute.png"
   ]
 }

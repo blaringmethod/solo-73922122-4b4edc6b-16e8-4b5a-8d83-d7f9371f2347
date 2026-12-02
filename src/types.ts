@@ -96,7 +96,15 @@ export interface ComputeRequest {
   boxes: BoxRects;
 }
 
-export type MaskComputer = (req: ComputeRequest) => Promise<MaskResult>;
+export interface MaskComputer {
+  (req: ComputeRequest): Promise<MaskResult>;
+  /**
+   * 释放计算端为该照片保留的灰度副本。
+   * 若该照片仍有在途计算，则推迟到最后一个计算结束后再释放，
+   * 保证“计算中仍能换图”、在途任务不会因灰度被删而失败。
+   */
+  releasePhoto?(imageId: string): void;
+}
 
 export type JobStatus = 'idle' | 'computing' | 'ready' | 'error';
 

@@ -7,10 +7,15 @@
  *     读回已确认画布像素，核验遮罩渲染后对比度仍 ≥ 4.5。
  *  B. 计算中换图：把会话计算机替换为“闸门”，让第二张图的计算挂起；随后切回
  *     亮斑图（命中缓存）；再放行第二张图的迟到结果，断言它被标记为 stale、
- *     只进入其自身 key 的缓存，已确认校样始终是亮斑图的 p=54。
+ *     直接丢弃（不进缓存、不替换候选），已确认校样始终是亮斑图的 p=54。
  *  C. 数值框改框：把横版框改成左上角小区域（控制点变为窄版框 g=235 → p=50），
  *     断言页面结果与 Node oracle 一致。
  *  D. 文件选择器载入第二张样图（走 File.arrayBuffer 路径）→ p=51 → 确认。
+ *  E. 真实鼠标拖拽移动窄版框，断言几何精确、重算与 oracle 一致。
+ *  F. 连续换图内存回收：计算中换图时旧灰度延迟释放（worker 在途计数=1、
+ *     releasePending=true）；算完后旧照片在会话/Worker/主线程资产表全部回收，
+ *     缓存清空、release 已发；多轮换图后只保留当前一张。
+ *  G. 恢复已确认校样后无需重新选文件：直接改框、重算、再确认，链路完整。
  *
  * 用法：先 `npm run build`，再 `npm run selfcheck:browser`
  * （脚本会在 4173 端口不可用时自动拉起 `npm run preview`；也可用 PROOF_URL 指定）。
@@ -127,6 +132,13 @@ async function main(): Promise<void> {
     await page.goto(BASE_URL, { waitUntil: 'networkidle', timeout: 60000 });
     check('页面标题与挂载', (await page.title()).includes('校样'), await page.title());
 
+    // 保存真实 Worker 计算机及其调试观察器：后续场景 B/F 会替换 session.computer，
+    // 场景 F 的装饰器仍需把计算/释放转发给这个真实客户端。
+    await page.evaluate(`(() => {
+      window.__realComputer = window.__proof.computer;
+      window.__realComputerDebug = window.__proof.computerDebug;
+    })()`);
+
     // ---------- 场景 A：亮斑样图全流程 ----------
     const oracleA = await oracleFor('bright-spots.png');
     console.log('Oracle A（bright-spots）:', {
@@ -211,8 +223,6 @@ async function main(): Promise<void> {
       { proofCanvas: readback.proofCanvas, contrast: proofContrast.toFixed(4) },
     );
 
-    const keyA = await page.evaluate(() => (window as any).__proof.session.state.confirmed.key as string);
-
     // ---------- 场景 B：计算中换图 + 迟到结果隔离 ----------
     await page.evaluate(() => {
       const w = window as unknown as Record<string, any>;
@@ -231,34 +241,54 @@ async function main(): Promise<void> {
     check('B 计算挂起时状态为 computing', statusDuringB === 'computing', statusDuringB);
     check('换图计算期间旧校样 A（54%）仍在左栏可见', confirmedDuringSwitch === '54%', confirmedDuringSwitch);
 
-    // 切回亮斑图（样例资源有缓存，且 A 的 key 结果已在会话缓存 → 立即就绪，不产生新闸门）
+    // 切回亮斑图：A 因在途计算尚未退休，但新载入是新世代 → 发起新的挂起计算（闸门 #2）。
+    // 左栏已确认校样始终保留；旧照片 A（第一世代）的迟到结果将被直接丢弃。
     await page.click('[data-testid="load-sample-bright"]');
+    await page.waitForFunction(() => (window as any).__gates.length === 2, null, { timeout: 30000 });
+    const statusBack = await page.getAttribute('[data-testid="status"]', 'data-state');
+    check('切回 A 后新世代任务挂起、状态仍为 computing（计算中可换图）', statusBack === 'computing', statusBack);
+
+    // 放行两个闸门：B（第二张，已退休）与 A 第一世代的结果都属迟到，直接丢弃；
+    // A 第二世代（当前草稿）的结果成为候选。
+    const gateMeta = await page.evaluate(() => {
+      const w = window as unknown as Record<string, any>;
+      const meta = w.__gates.map((g: any) => ({
+        key: g.req.key,
+        photoId: g.req.photo.id,
+        p: w.__proof.core
+          .solveSharedMask({
+            key: g.req.key,
+            width: g.req.photo.width,
+            height: g.req.photo.height,
+            gray: g.req.photo.gray,
+            boxes: g.req.boxes,
+          })
+          .opacity,
+      }));
+      for (const gate of w.__gates) {
+        gate.resolve(
+          w.__proof.core.solveSharedMask({
+            key: gate.req.key,
+            width: gate.req.photo.width,
+            height: gate.req.photo.height,
+            gray: gate.req.photo.gray,
+            boxes: gate.req.boxes,
+          }),
+        );
+      }
+      return meta;
+    });
     await page.waitForFunction(
       () => document.querySelector('[data-testid="status"]')?.getAttribute('data-state') === 'ready',
       null,
       { timeout: 15000 },
     );
     const candAfterBack = await textOf(page, '[data-testid="candidate-opacity"]');
-    const gateCountAfterBack = await page.evaluate(() => (window as any).__gates.length);
-    check('切回 A 后候选恢复 54% 且未发起新的挂起计算', candAfterBack === '54%' && gateCountAfterBack === 1, {
-      candAfterBack,
-      gateCountAfterBack,
-    });
+    check('两个迟到结果结算后当前候选为亮斑 A 的 54%', candAfterBack === '54%', { candAfterBack, gateMeta });
 
-    // 放行 B 的迟到结果（用页面内同一核心真实求解）
-    const staleInfo = await page.evaluate(() => {
-      const w = window as unknown as Record<string, any>;
-      const gate = w.__gates[0];
-      const res = w.__proof.core.solveSharedMask({
-        key: gate.req.key,
-        width: gate.req.photo.width,
-        height: gate.req.photo.height,
-        gray: gate.req.photo.gray,
-        boxes: gate.req.boxes,
-      });
-      gate.resolve(res);
-      return { keyB: gate.req.key, pB: res.opacity, cacheHasB: w.__proof.session.cache.has(gate.req.key) };
-    });
+    // B 的迟到结果（闸门 #0）必须已被直接丢弃
+    const photoIdB = gateMeta[0].photoId;
+    const staleInfo = { keyB: gateMeta[0].key, photoIdB, pB: gateMeta[0].p };
     check('B 迟到结果自身 p=51（与 Node oracle 一致）', staleInfo.pB === (await oracleFor('second-photo.png')).opacity, staleInfo);
 
     await page.waitForFunction(
@@ -267,19 +297,43 @@ async function main(): Promise<void> {
       { timeout: 10000 },
     );
     await new Promise((r) => setTimeout(r, 300));
-    const stateAfterStale = await page.evaluate(() => {
+    const stateAfterStale = await page.evaluate((photoIdB: string) => {
       const s = (window as any).__proof.session;
+      const assets = (window as any).__proof.photoAssets as Map<string, any>;
+      const retiredAsset = assets.get(photoIdB);
       return {
         candidateKey: s.state.candidate?.key,
+        candidatePhotoId: s.state.candidate ? String(s.state.candidate.key).split('|')[0] : null,
         candidateP: s.state.candidate?.opacity,
         confirmedKey: s.state.confirmed?.key,
+        confirmedPhotoId: s.state.confirmed ? String(s.state.confirmed.key).split('|')[0] : null,
         confirmedP: s.state.confirmed?.result.opacity,
-        cacheHasB: s.cache.has((window as any).__gates[0].req.key),
+        cacheHasB: s.hasCacheForPhoto(photoIdB),
+        retained: s.retainedPhotoIds() as string[],
+        // B 的主线程资产应已被退休回调释放：资产表移除或灰度/画布已清空
+        assetDisposed: !retiredAsset || (retiredAsset.gray.length === 0 && retiredAsset.source.width === 0),
         staleLogged: s.state.events.some((e: any) => e.kind === 'compute-stale'),
+        staleDropped: s.state.events.some((e: any) => e.kind === 'compute-stale' && String(e.message).includes('直接丢弃')),
       };
-    });
-    check('迟到 B 未应用：候选/确认仍是 A 的 key 与 54%', stateAfterStale.candidateKey === keyA && stateAfterStale.confirmedKey === keyA && stateAfterStale.confirmedP === 54 && stateAfterStale.candidateP === 54, stateAfterStale);
-    check('迟到结果按其自身 key 归档缓存且有 stale 日志', stateAfterStale.cacheHasB === true && stateAfterStale.staleLogged === true, stateAfterStale);
+    }, staleInfo.photoIdB);
+    check(
+      '迟到 B 未应用：候选与已确认校样都不是 B，且两者 p 均为 54%',
+      stateAfterStale.candidatePhotoId !== staleInfo.photoIdB &&
+        stateAfterStale.confirmedPhotoId !== staleInfo.photoIdB &&
+        stateAfterStale.confirmedP === 54 &&
+        stateAfterStale.candidateP === 54,
+      stateAfterStale,
+    );
+    check(
+      '已退休照片 B 的迟到结果直接丢弃：不进缓存、主线程资产已释放、有丢弃日志',
+      stateAfterStale.cacheHasB === false &&
+        stateAfterStale.assetDisposed === true &&
+        stateAfterStale.staleDropped === true &&
+        stateAfterStale.staleLogged === true &&
+        stateAfterStale.retained.length === 2 &&
+        stateAfterStale.retained.includes(staleInfo.photoIdB) === false,
+      stateAfterStale,
+    );
     await page.screenshot({ path: join(shotsDir, '03-race-stale-result.png'), fullPage: true });
 
     await page.click('[data-testid="confirm-button"]');
@@ -463,6 +517,309 @@ async function main(): Promise<void> {
     );
     await page.screenshot({ path: join(shotsDir, '06-drag-narrow.png'), fullPage: true });
 
+    // ---------- 场景 F：连续换图的内存回收（计算中可换图 + 延迟释放 + 资产回收） ----------
+    // 包装器是“装饰器”：把每次计算转发给真实 Worker（真实灰度 attach/release 生命周期
+    // 全部照常发生），同时把结果挂成可由测试控制放行的闸门，并镜像在途/释放计数。
+    // 用字符串形式的 evaluate：Playwright 不改写字符串内容，
+    // 可彻底避开 tsx/esbuild keepNames 注入的 __name（页面上下文没有该辅助函数）。
+    const mem = (await page.evaluate(`(() => {
+      const w = window;
+      // 场景 C 中途发生过 page.reload，预存的全局引用已失效；F 开始时重新取当前真实客户端。
+      // 此时 session.computer 仍是页面初始化时的真实 Worker 计算机（场景 B 的替换随刷新消失）。
+      const real = w.__proof.computer;
+      w.__realComputer = real;
+      w.__realComputerDebug = w.__proof.computerDebug;
+      w.__gates = [];
+      w.__releaseCalls = [];
+      w.__wrapState = new Map();
+      const wrapStateOf = (imageId) => {
+        let s = w.__wrapState.get(imageId);
+        if (!s) { s = { inFlight: 0, releasePending: false }; w.__wrapState.set(imageId, s); }
+        return s;
+      };
+      w.__gatedComputer = Object.assign(
+        (req) => {
+          const s = wrapStateOf(req.photo.id);
+          s.inFlight += 1;
+          const realPromise = real(req);
+          return new Promise((resolve, reject) => {
+            w.__gates.push({
+              req,
+              resolve: (v) => { s.inFlight = Math.max(0, s.inFlight - 1); resolve(v); },
+              reject: (e) => { s.inFlight = Math.max(0, s.inFlight - 1); reject(e); },
+              realPromise,
+            });
+          });
+        },
+        {
+          releasePhoto: (imageId) => {
+            w.__releaseCalls.push(imageId);
+            const s = w.__wrapState.get(imageId);
+            if (s && s.inFlight > 0) s.releasePending = true;
+            else w.__wrapState.delete(imageId);
+            real.releasePhoto?.(imageId);
+          },
+          __debug: {
+            retainedImageIds: () => Array.from(w.__wrapState.keys()),
+            stateOf: (imageId) => {
+              const s = w.__wrapState.get(imageId);
+              return s ? { inFlight: s.inFlight, releasePending: s.releasePending } : null;
+            },
+            real: w.__realComputerDebug,
+          },
+        },
+      );
+      w.__proof.session.computer = w.__gatedComputer;
+      const heapBefore =
+        typeof performance !== 'undefined' && performance.memory
+          ? performance.memory.usedJSHeapSize
+          : null;
+      // 场景 F 开始前真实 Worker 已保留的照片（来自 A~E，当时会话用的是别的计算机实现，
+      // 无法回收）。F 的泄漏判定只关注 F 期间新增的照片是否被正确释放。
+      const baselineRealRetained = w.__realComputerDebug.retainedImageIds().slice();
+      return { heapBefore, baselineRealRetained };
+    })()`)) as { heapBefore: number | null; baselineRealRetained: string[] };
+
+    // F-1：载入第二张 → 计算挂起时立刻再载入亮斑图（计算中换图）
+    await page.click('[data-testid="load-sample-second"]');
+    await page.waitForFunction(() => (window as any).__gates.length === 1, null, { timeout: 30000 });
+    const secondId: string = await page.evaluate(() => (window as any).__gates[0].req.photo.id);
+    const deferredDuringCompute = await page.evaluate((id: string) => {
+      const w = window as any;
+      const s = w.__proof.session;
+      // 包装器（当前 session.computer）自己的调试观察器
+      const dbg = w.__gatedComputer.__debug;
+      return {
+        sessionInFlight: s.inFlightPhotoIds(),
+        wrapState: dbg.stateOf(id),
+        // 会话层在在途期间不得提前请求释放
+        releaseNotCalled: w.__releaseCalls.includes(id) === false,
+        assetsHasSecond: w.__proof.photoAssets.has(id),
+      };
+    }, secondId);
+    check(
+      'F 计算中换图：在途照片保留（会话在途计数=1），且未提前请求释放灰度',
+      deferredDuringCompute.sessionInFlight.includes(secondId) &&
+        deferredDuringCompute.wrapState?.inFlight === 1 &&
+        deferredDuringCompute.releaseNotCalled === true &&
+        deferredDuringCompute.assetsHasSecond === true,
+      deferredDuringCompute,
+    );
+
+    await page.click('[data-testid="load-sample-bright"]');
+    await page.waitForFunction(() => (window as any).__gates.length === 2, null, { timeout: 30000 });
+    const brightId: string = await page.evaluate(() => (window as any).__gates[1].req.photo.id);
+
+    // F-2：放行两张图的结果。第二张（已退休）的迟到结果被丢弃；亮斑成为候选。
+    await page.evaluate(() => {
+      const w = window as any;
+      for (const gate of w.__gates) {
+        const res = w.__proof.core.solveSharedMask({
+          key: gate.req.key,
+          width: gate.req.photo.width,
+          height: gate.req.photo.height,
+          gray: gate.req.photo.gray,
+          boxes: gate.req.boxes,
+        });
+        gate.resolve(res);
+      }
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const afterSettle = await page.evaluate((ids: { secondId: string; brightId: string; baseline: string[] }) => {
+      const w = window as any;
+      const s = w.__proof.session;
+      const dbg = w.__gatedComputer.__debug;
+      const assets = w.__proof.photoAssets;
+      const secondAsset = assets.get(ids.secondId);
+      const realRetained = dbg.real.retainedImageIds() as string[];
+      // 只看 F 期间新增的真实 Worker 保留项（排除 F 前历史遗留）
+      const fRealRetained = realRetained.filter((id) => !ids.baseline.includes(id));
+      return {
+        retained: s.retainedPhotoIds(),
+        cacheHasSecond: s.hasCacheForPhoto(ids.secondId),
+        cacheHasBright: s.hasCacheForPhoto(ids.brightId),
+        fRealRetained,
+        releasedCalls: w.__releaseCalls.slice(),
+        secondAssetDisposed: !secondAsset || (secondAsset.gray.length === 0 && secondAsset.source.width === 0),
+        candidateP: s.state.candidate?.opacity,
+        wrapStillHasSecond: dbg.retainedImageIds().includes(ids.secondId),
+      };
+    }, { secondId, brightId, baseline: mem.baselineRealRetained });
+    check(
+      'F 算完后旧照片全面回收：会话/包装器/真实 Worker 均不再保留、缓存清空、release 已转发、主线程资产已释放',
+      afterSettle.retained.includes(secondId) === false &&
+        afterSettle.retained.includes(brightId) === true &&
+        afterSettle.cacheHasSecond === false &&
+        afterSettle.cacheHasBright === true &&
+        afterSettle.fRealRetained.includes(secondId) === false &&
+        afterSettle.fRealRetained.includes(brightId) === true &&
+        afterSettle.wrapStillHasSecond === false &&
+        afterSettle.releasedCalls.includes(secondId) === true &&
+        afterSettle.secondAssetDisposed === true &&
+        afterSettle.candidateP === 54,
+      afterSettle,
+    );
+    const retainedSizeAfterF2 = afterSettle.retained.length;
+
+    // F-3：再连续换两轮，验证不会有任何照片累积
+    await page.click('[data-testid="load-sample-second"]');
+    await page.waitForFunction(() => (window as any).__gates.length === 3, null, { timeout: 30000 });
+    await page.click('[data-testid="load-sample-bright"]');
+    await page.waitForFunction(() => (window as any).__gates.length === 4, null, { timeout: 30000 });
+    await page.evaluate(() => {
+      const w = window as any;
+      for (const gate of w.__gates.slice(2)) {
+        const res = w.__proof.core.solveSharedMask({
+          key: gate.req.key,
+          width: gate.req.photo.width,
+          height: gate.req.photo.height,
+          gray: gate.req.photo.gray,
+          boxes: gate.req.boxes,
+        });
+        gate.resolve(res);
+      }
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const afterRounds = await page.evaluate((arg: { heapBefore: number | null; baseline: string[] }) => {
+      const w = window as any;
+      const s = w.__proof.session;
+      const dbg = w.__gatedComputer.__debug;
+      const assets = w.__proof.photoAssets;
+      const perf = performance as any;
+      const heapAfter = perf.memory ? perf.memory.usedJSHeapSize : null;
+      const fRealRetained = (dbg.real.retainedImageIds() as string[]).filter(
+        (id) => !arg.baseline.includes(id),
+      );
+      // 每个被放行闸门的照片若已不在草稿/校样中，都应已被释放
+      const retiredGateIds = (w.__gates as any[])
+        .map((g) => g.req.photo.id)
+        .filter((id: string) => !s.retainedPhotoIds().includes(id));
+      const allRetiredReleased = retiredGateIds.every(
+        (id: string) =>
+          w.__releaseCalls.includes(id) &&
+          !dbg.retainedImageIds().includes(id) &&
+          !fRealRetained.includes(id),
+      );
+      return {
+        retained: s.retainedPhotoIds(),
+        fRealRetained,
+        assetCount: assets.size,
+        allRetiredReleased,
+        heapBefore: arg.heapBefore,
+        heapAfter,
+      };
+    }, { heapBefore: mem.heapBefore, baseline: mem.baselineRealRetained });
+    check(
+      'F 多轮换图后无累积：保留集不增长（仅草稿+已确认校样），且每个退出照片都已彻底释放',
+      afterRounds.retained.length <= retainedSizeAfterF2 &&
+        afterRounds.retained.length <= 2 &&
+        afterRounds.fRealRetained.length <= 2 &&
+        afterRounds.assetCount <= 2 &&
+        afterRounds.allRetiredReleased === true,
+      afterRounds,
+    );
+    await page.screenshot({ path: join(shotsDir, '07-memory-release.png'), fullPage: true });
+
+    // ---------- 场景 G：恢复已确认校样后直接改框、重算、确认（无需重新选文件） ----------
+    // 先确认当前亮斑草稿为校样
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="status"]')?.getAttribute('data-state') === 'ready',
+      null,
+      { timeout: 15000 },
+    );
+    await page.click('[data-testid="confirm-button"]');
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="confirmed-opacity"]')?.textContent?.trim() === '54%',
+      null,
+      { timeout: 10000 },
+    );
+    // 换入第二张并完成一次确认，让亮斑成为“上一份校样”；再点恢复
+    await page.click('[data-testid="load-sample-second"]');
+    await page.waitForFunction(() => (window as any).__gates.length === 5, null, { timeout: 30000 });
+    await page.evaluate(() => {
+      const w = window as any;
+      const gate = w.__gates[4];
+      gate.resolve(
+        w.__proof.core.solveSharedMask({
+          key: gate.req.key,
+          width: gate.req.photo.width,
+          height: gate.req.photo.height,
+          gray: gate.req.photo.gray,
+          boxes: gate.req.boxes,
+        }),
+      );
+    });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="candidate-opacity"]')?.textContent?.trim() === '51%',
+      null,
+      { timeout: 15000 },
+    );
+    await page.click('[data-testid="confirm-button"]');
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="confirmed-opacity"]')?.textContent?.trim() === '51%',
+      null,
+      { timeout: 10000 },
+    );
+    // 点“恢复已确认校样”：草稿回到第二张的已确认状态（同一资产，缓存命中）
+    await page.click('[data-testid="revert-button"]');
+    await new Promise((r) => setTimeout(r, 200));
+    const afterRevert = await page.evaluate(() => {
+      const s = (window as any).__proof.session;
+      return {
+        draftId: s.state.draft.photo?.id,
+        confirmedId: s.state.confirmed?.photo.id,
+        status: s.state.status,
+        candidateP: s.state.candidate?.opacity,
+      };
+    });
+    check(
+      'G 恢复后草稿与已确认校样是同一张照片，且结果缓存命中直接就绪（无需重新选文件）',
+      afterRevert.draftId === afterRevert.confirmedId &&
+        afterRevert.status === 'ready' &&
+        afterRevert.candidateP === 51,
+      afterRevert,
+    );
+    // 直接改框 → 重算 → 再确认
+    const narrowW = page.locator('[data-box="narrow"] input[data-field="w"]');
+    await narrowW.fill('900');
+    await narrowW.dispatchEvent('change');
+    await narrowW.press('Tab');
+    await page.waitForFunction(() => (window as any).__gates.length === 6, null, { timeout: 15000 });
+    const oracleG = await page.evaluate(() => {
+      const w = window as any;
+      const s = w.__proof.session;
+      const gate = w.__gates[5];
+      const res = w.__proof.core.solveSharedMask({
+        key: gate.req.key,
+        width: gate.req.photo.width,
+        height: gate.req.photo.height,
+        gray: gate.req.photo.gray,
+        boxes: gate.req.boxes,
+      });
+      gate.resolve(res);
+      return { opacity: res.opacity, boxes: s.state.draft.boxes };
+    });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="status"]')?.getAttribute('data-state') === 'ready',
+      null,
+      { timeout: 15000 },
+    );
+    const gCand = await textOf(page, '[data-testid="candidate-opacity"]');
+    check('G 恢复后改框重算成功（未重新选文件），页面 p 与求解器一致', gCand === `${oracleG.opacity}%`, {
+      page: gCand,
+      oracle: oracleG.opacity,
+      narrow: oracleG.boxes.narrow,
+    });
+    await page.click('[data-testid="confirm-button"]');
+    await page.waitForFunction(
+      (p) => document.querySelector('[data-testid="confirmed-opacity"]')?.textContent?.trim() === p,
+      `${oracleG.opacity}%`,
+      { timeout: 10000 },
+    );
+    const gConfirmed = await textOf(page, '[data-testid="confirmed-opacity"]');
+    check('G 恢复 → 改框 → 重算 → 确认链路完整，校样更新为新 p', gConfirmed === `${oracleG.opacity}%`, gConfirmed);
+    await page.screenshot({ path: join(shotsDir, '08-revert-recompute.png'), fullPage: true });
+
     check('浏览器无 pageerror', pageErrors.length === 0, pageErrors);
     // Worker / 第三方可能有无害 warning；只把真正的 console error 列出供人工判断
     check('浏览器 console 无 error 级别日志', consoleErrors.length === 0, consoleErrors);
@@ -483,6 +840,8 @@ async function main(): Promise<void> {
         'docs/selfcheck/shots/04-box-edit-p50.png',
         'docs/selfcheck/shots/05-file-second-confirmed.png',
         'docs/selfcheck/shots/06-drag-narrow.png',
+        'docs/selfcheck/shots/07-memory-release.png',
+        'docs/selfcheck/shots/08-revert-recompute.png',
       ],
     };
     writeFileSync(join(root, 'docs', 'selfcheck', 'browser-selfcheck.json'), JSON.stringify(report, null, 2));

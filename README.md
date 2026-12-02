@@ -6,8 +6,31 @@
 都达到 **4.5** 的**最低整数百分比不透明度**。
 
 页面采用「已确认校样 / 编辑草稿」双栏与任务世代守卫：改框、换图期间旧校样始终可看；
-新遮罩必须计算完成且与当前照片+框匹配，才能「确认采用」；迟到结果只归档到它对应的
-照片与框（内容 key 缓存），绝不会应用到新草稿。
+新遮罩必须计算完成且与当前照片+框匹配，才能「确认采用」；仍在使用的照片其迟到结果
+只归档到它对应的照片与框（内容 key 缓存），绝不会应用到新草稿；**已退出草稿与已确认
+校样的照片，其迟到结果直接丢弃（不进缓存、不替换候选），并在当前遮罩算完后释放计算端
+灰度副本与主线程画布，连续载入多张 4096 照片也不会累积内存。**
+
+## 内存生命周期（连续换图不泄漏）
+
+每张照片同时存在三份大内存副本，全部按“是否仍被草稿或已确认校样引用 + 是否仍有在途
+计算”管理：
+
+1. **Worker 灰度平面**（4096² ≈ 16 MB，结构化克隆副本）：`mask.worker.ts` 为每张照片
+   维护在途计数 `inFlight` 与待释放标记 `releasePending`。主线程 `computer.ts` 的
+   `releasePhoto(imageId)` 在该照片仍有在途计算时只打标记，等最后一个结果返回后才向
+   Worker 发 `release`——因此**计算中可以随时换图**，在途任务不会因灰度被删而失败；
+   算完后 Worker 立即 `delete` 灰度，下一次使用同一 id 会重新 attach。
+2. **会话结果缓存**（`ProofSession.cache`）：照片退休时按 key 前缀清掉它的全部
+   `MaskResult`；仍在计算时推迟到结果结算后回收。退休后即使结果晚到也不会重新入缓存。
+3. **主线程资产**（`PhotoAsset.gray` + 全分辨率 RGBA 画布 ≈ 64 MB）：会话通过
+   `onRetirePhoto` 回调通知 UI，UI 从资产表移除并把画布宽高置 0（释放后备存储）、
+   断开灰度引用。样图按钮不再做永久缓存，每次点击重新解码（HTTP 层仍走浏览器缓存）。
+
+世代守卫为每张照片维护 `generation`：同一 id 被重新解码载入时世代 +1，旧世代在途任务
+的结果一律按“已退休/旧世代”丢弃，绝不可能替换当前候选。最近一次已确认校样的照片始终
+保留，点「恢复已确认校样」后可直接改框、重算、确认，无需重新选文件。
+
 
 ## 计算口径（与代码、页面「计算口径」折叠区一致）
 
@@ -51,10 +74,10 @@ src/
     png.ts           # 零依赖 8 位灰度 PNG 解码器（chunk/IDAT/5 种行滤镜）
     photo.ts         # PNG 字节 → PhotoAsset（灰度平面 + 重建画布源）
     geometry.ts      # 矩形夹紧/默认框/命中检测/手柄缩放/key
-    session.ts       # 校样会话：confirmed/draft、世代令牌、key 缓存、确认守卫
+    session.ts       # 校样会话：confirmed/draft、世代令牌、照片退休与缓存清理、确认守卫
   workers/
-    mask.worker.ts        # Worker 求解
-    computer.ts           # Worker 客户端（请求 id 关联、灰度 attach）
+    mask.worker.ts        # Worker 求解；按在途计数延迟释放灰度副本
+    computer.ts           # Worker 客户端（请求 id 关联、灰度 attach、releasePhoto）
   ui/
     canvasView.ts     # 画布适配、照片/遮罩/双框/标签/手柄绘制与命中
     editorController.ts # 拖拽移动、8 手柄缩放、方向键微调
@@ -76,20 +99,20 @@ docs/selfcheck/           # 浏览器自测 JSON 与截图证据
 npm install
 npm run dev          # Vite 开发服务器（默认 http://localhost:5173）
 npm run typecheck    # tsc --noEmit
-npm test             # Vitest：5 个测试文件 26 个用例
+npm test             # Vitest：5 个测试文件 28 个用例
 npm run build        # 产出 dist/（含独立 mask.worker chunk）
 npm run preview      # 预览构建产物 http://127.0.0.1:4173
 npm run samples      # 重新生成 public/samples 下两张样图
 ```
 
 浏览器端到端自测（会真实启动 Chromium，覆盖亮斑全流程、「计算中换图」竞态、
-数值改框、文件载入与真实鼠标拖拽）：
+数值改框、文件载入、真实鼠标拖拽、连续换图内存回收与恢复后重算）：
 
 ```bash
 npm run build
 # 另开终端：npm run preview
 npm run selfcheck:browser
-# 结果：docs/selfcheck/browser-selfcheck.json（20 项断言）与 docs/selfcheck/shots/*.png（01-06）
+# 结果：docs/selfcheck/browser-selfcheck.json（27 项断言）与 docs/selfcheck/shots/*.png（01-08）
 ```
 
 > 受限 Linux 容器若缺少 Chromium 系统库，可执行 `npx playwright install-deps chromium`
@@ -124,11 +147,12 @@ docker compose up --build
 4. 点「✓ 确认采用此遮罩为校样」后，左栏「已确认校样」才更新为该照片+框+遮罩，
    并显示徽章与完整元信息；之后继续改框/换图，左栏旧校样保持不变，
    直到新候选算好并再次确认。「恢复已确认校样」可把草稿回退到最近确认版本。
-5. 底部事件日志记录载入、任务起止、**迟到结果隔离（compute-stale）**、确认、回退等，
-   可直接核对世代守卫行为。
+5. 底部事件日志记录载入、任务起止、**迟到结果隔离（compute-stale）**、确认、回退、
+   照片退休与灰度/缓存释放等，可直接核对世代守卫与内存回收行为。
 
 ## 自测与交付核对
 
-见 [`docs/self-test-report.md`](docs/self-test-report.md)：类型检查、26 个单元测试、
-构建、20 项 Playwright 浏览器断言（含亮斑读回对比度 4.6075、计算中换图的迟到结果隔离、
-真实鼠标拖拽）与截图证据，以及已实现 / 已验证 / 未完成事项的诚实清单。
+见 [`docs/self-test-report.md`](docs/self-test-report.md)：类型检查、28 个单元测试、
+构建、27 项 Playwright 浏览器断言（含亮斑读回对比度 4.6075、计算中换图的迟到结果隔离、
+真实鼠标拖拽、连续换图内存回收、恢复后改框重算）与截图证据，以及已实现 / 已验证 /
+未完成事项的诚实清单。

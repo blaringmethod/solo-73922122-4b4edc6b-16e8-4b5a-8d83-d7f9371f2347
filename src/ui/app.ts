@@ -128,7 +128,7 @@ const SHELL = `
 
   <section class="card log-card" aria-label="会话事件日志">
     <div class="card-head">
-      <h2>会话事件日志 <span class="sub">世代令牌守卫：迟到结果只归档到它对应的照片与框</span></h2>
+      <h2>会话事件日志 <span class="sub">世代令牌守卫：迟到结果只归属于它对应的照片与框；已退出照片的迟到结果直接丢弃</span></h2>
       <button type="button" class="btn tiny" id="clear-log-btn">清空日志</button>
     </div>
     <ol class="event-log" id="event-log" data-testid="event-log"></ol>
@@ -203,21 +203,53 @@ export function mountApp(root: HTMLElement): void {
     methodBody: $<HTMLDivElement>('#method-body'),
   };
 
-  const session = new ProofSession(createWorkerComputer());
+  /**
+   * 主线程上各照片资产的引用表，仅用于退休时释放后备存储；
+   * 不再做“样图永久缓存”——那样会把每张 4096 照片的灰度与 RGBA 画布一直留在内存里。
+   */
+  const photoAssets = new Map<string, PhotoAsset>();
+
+  function disposePhotoAsset(photoId: string): void {
+    const asset = photoAssets.get(photoId);
+    if (!asset) return;
+    photoAssets.delete(photoId);
+    // 断开灰度平面引用（Uint8Array 由 GC 回收）。
+    asset.gray = new Uint8Array(0);
+    // 释放画布后备存储（RGBA 全分辨率位图，4096² 约 64 MB）。
+    const source = asset.source as unknown as { width?: number; height?: number };
+    if (
+      typeof HTMLCanvasElement !== 'undefined' &&
+      asset.source instanceof HTMLCanvasElement
+    ) {
+      asset.source.width = 0;
+      asset.source.height = 0;
+    } else if (source && typeof source.width === 'number') {
+      source.width = 0;
+      source.height = 0;
+    }
+  }
+
+  const computer = createWorkerComputer();
+  const session = new ProofSession(computer, {
+    onRetirePhoto: (photoId) => disposePhotoAsset(photoId),
+  });
   const ui: EditorUiState = { selectedId: 'wide', activeHandle: null };
   const views: { proof: ViewTransform | null; editor: ViewTransform | null } = {
     proof: null,
     editor: null,
   };
-  const sampleCache = new Map<string, PhotoAsset>();
   let computeTimer: ReturnType<typeof setTimeout> | null = null;
   let busy = false;
 
   // 供浏览器自测 / 人工调试使用的只读挂钩
   (window as unknown as Record<string, unknown>).__proof = {
     session,
+    computer,
+    computerDebug: (computer as unknown as Record<string, unknown>)['computerDebug'],
     ui,
     views,
+    photoAssets,
+    disposePhotoAsset,
     core: { solveSharedMask },
   };
 
@@ -321,7 +353,7 @@ export function mountApp(root: HTMLElement): void {
         <li>相对亮度（WCAG 2.1）：<code>L = c/12.92</code>（c≤0.04045），否则 <code>L = ((c+0.055)/1.055)^2.4</code>；白字 <code>L=1</code>。</li>
         <li>对比度：<code>C = (1+0.05)/(L_bg+0.05) ≥ ${TARGET_RATIO}</code>，等价于 <code>L_bg ≤ ${L_MAX.toFixed(6)}</code>，即混合后编码灰度 ≤ <code>${GRAY_BYTE_CAP.toFixed(2)}/255</code>。</li>
         <li>求解：扫描两框内<strong>每一个</strong>像素，对 <code>p=0..100</code> 逐档用完整公式判定，取最小整数；并复核所选档违例像素为 0、上一档存在违例。</li>
-        <li>一致性：每次改框 / 换图都有世代令牌；异步结果返回时核对照片 id 与两个整数框组成的 key。迟到结果只写入该 key 的缓存，绝不可能应用到新草稿；只有当前 key 的结果能被「确认采用」。</li>
+        <li>一致性与内存回收：每次改框 / 换图都有世代令牌；异步结果返回时核对照片世代、id 与两个整数框组成的 key。仍在使用的照片其迟到结果只写入该 key 的缓存、绝不可能应用到新草稿；<strong>已退出草稿与已确认校样的照片，其迟到结果直接丢弃，不进缓存、不替换候选</strong>，并在当前遮罩算完后释放计算端灰度副本与主线程画布。</li>
       </ol>
     `;
   }
@@ -514,6 +546,7 @@ export function mountApp(root: HTMLElement): void {
     refs.loadFileBtn.textContent = '解码中…';
     try {
       const photo = await loadPhotoFromFile(file);
+      photoAssets.set(photo.id, photo);
       session.loadPhoto(photo);
       session.recompute();
       showToast(`已载入 ${photo.name}（${photo.width}×${photo.height}）`);
@@ -532,12 +565,6 @@ export function mountApp(root: HTMLElement): void {
   async function loadSample(defIndex: number): Promise<void> {
     const def = SAMPLE_DEFS[defIndex];
     if (busy) return;
-    const cached = sampleCache.get(def.cacheKey);
-    if (cached) {
-      session.loadPhoto(cached);
-      session.recompute();
-      return;
-    }
     busy = true;
     const btn = root.querySelector<HTMLButtonElement>(`[data-testid="${def.testid}"]`);
     if (btn) {
@@ -546,8 +573,9 @@ export function mountApp(root: HTMLElement): void {
     }
     try {
       const url = `${import.meta.env.BASE_URL}${def.urlPath}`;
+      // 每次点击都重新解码；照片退休后旧资产已被释放，不做会导致内存泄漏的永久缓存。
       const photo = await loadPhotoFromUrl(url, def.name);
-      sampleCache.set(def.cacheKey, photo);
+      photoAssets.set(photo.id, photo);
       session.loadPhoto(photo);
       session.recompute();
       showToast(`已载入样图：${def.name}`);
